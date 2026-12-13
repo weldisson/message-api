@@ -7,7 +7,7 @@ RUN apk add --no-cache git
 
 # Copia package.json e instala dependências
 COPY package*.json ./
-RUN npm ci --only=production
+RUN npm ci --omit=dev
 
 # Copia o código da aplicação
 COPY . .
