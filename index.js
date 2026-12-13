@@ -11,6 +11,7 @@ import {
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
+import { RecipientError, resolveRecipientJid } from './lib/recipient.js';
 
 const app = express();
 app.use(cors());
@@ -112,7 +113,6 @@ async function connectToWhatsApp() {
     logger: pino({ level: 'silent' }),
     auth: state,
     browser: Browsers.ubuntu('Chrome'),
-    printQRInTerminal: false,
     connectTimeoutMs: 60000,
     qrTimeout: 40000,
     defaultQueryTimeoutMs: 60000,
@@ -201,6 +201,8 @@ async function connectToWhatsApp() {
       const messageData = {
         id: message.key.id,
         remoteJid: message.key.remoteJid,
+        remoteJidAlt: message.key.remoteJidAlt,
+        addressingMode: message.key.addressingMode,
         fromMe: message.key.fromMe,
         timestamp: message.messageTimestamp,
         pushName: message.pushName || 'Desconhecido',
@@ -208,7 +210,8 @@ async function connectToWhatsApp() {
         messageType: messageType,
         text: text,
         isGroup: message.key.remoteJid?.endsWith('@g.us'),
-        participant: message.key.participant
+        participant: message.key.participant,
+        participantAlt: message.key.participantAlt
       };
 
       logger.info(`De: ${messageData.pushName} (${messageData.remoteJid})`);
@@ -236,7 +239,7 @@ async function connectToWhatsApp() {
 app.get('/', (req, res) => {
   res.json({
     service: 'WhatsApp Baileys API',
-    version: '1.0.0',
+    version: '1.1.0',
     status: connectionState,
     connected: isConnected
   });
@@ -304,14 +307,11 @@ app.post('/send', async (req, res) => {
   }
 
   let jid = rawTo;
+  let requestedJid = rawTo;
   try {
-    if (!rawTo.includes('@')) {
-      if (rawTo.includes('-')) {
-        jid = `${rawTo}@g.us`;
-      } else {
-        jid = `${rawTo}@s.whatsapp.net`;
-      }
-    }
+    const recipient = await resolveRecipientJid(rawTo, sock, logger);
+    jid = recipient.jid;
+    requestedJid = recipient.requestedJid;
 
     logger.info(`\n=== Enviando mensagem ===`);
     logger.info(`Para: ${jid}`);
@@ -342,14 +342,6 @@ app.post('/send', async (req, res) => {
       }
       
       await new Promise(resolve => setTimeout(resolve, 2000));
-    } else {
-      const contact = await sock.onWhatsApp(jid);
-      if (!contact || !contact[0]?.exists) {
-        return res.status(400).json({
-          error: 'Número não está registrado no WhatsApp',
-          to: jid
-        });
-      }
     }
 
     let sendError = null;
@@ -379,10 +371,19 @@ app.post('/send', async (req, res) => {
     res.json({
       success: true,
       message: 'Mensagem enviada com sucesso',
-      to: jid
+      to: jid,
+      requestedTo: requestedJid
     });
   } catch (error) {
     logger.error('Erro ao enviar mensagem:', error.message);
+
+    if (error instanceof RecipientError) {
+      return res.status(error.statusCode).json({
+        error: error.message,
+        code: error.code,
+        to: requestedJid
+      });
+    }
 
     if (error?.message?.includes('No sessions')) {
       return res.status(503).json({
@@ -438,6 +439,7 @@ app.get('/groups', async (req, res) => {
         base.participantList = rawParticipants;
         base.desc = group.desc?.toString() || '';
         base.owner = group.owner;
+        base.ownerPn = group.ownerPn;
       }
 
       return base;
@@ -531,11 +533,11 @@ app.post('/send-media', async (req, res) => {
     });
   }
 
+  let requestedJid = to?.toString().trim();
   try {
-    let jid = to;
-    if (!to.includes('@')) {
-      jid = `${to}@s.whatsapp.net`;
-    }
+    const recipient = await resolveRecipientJid(to, sock, logger);
+    const jid = recipient.jid;
+    requestedJid = recipient.requestedJid;
 
     // Baixa o arquivo
     const response = await fetch(url);
@@ -582,10 +584,18 @@ app.post('/send-media', async (req, res) => {
     res.json({
       success: true,
       message: `Mídia ${type} enviada com sucesso`,
-      to: jid
+      to: jid,
+      requestedTo: requestedJid
     });
   } catch (error) {
     logger.error('Erro ao enviar mídia:', error);
+    if (error instanceof RecipientError) {
+      return res.status(error.statusCode).json({
+        error: error.message,
+        code: error.code,
+        to: requestedJid
+      });
+    }
     res.status(500).json({
       error: 'Erro ao enviar mídia',
       details: error.message
@@ -620,7 +630,7 @@ app.post('/webhook', (req, res) => {
 /**
  * POST /send-document - Envia documento via base64 (para backups, etc)
  * Body: {
- *   "to": "5521979052877",
+ *   "to": "5511999999999",
  *   "base64": "UEsDBBQAAAA...",
  *   "filename": "backup.dump",
  *   "caption": "Backup do banco"
@@ -639,11 +649,11 @@ app.post('/send-document', async (req, res) => {
     });
   }
 
+  let requestedJid = to.toString().trim();
   try {
-    let jid = to.toString().trim();
-    if (!jid.includes('@')) {
-      jid = `${jid}@s.whatsapp.net`;
-    }
+    const recipient = await resolveRecipientJid(to, sock, logger);
+    const jid = recipient.jid;
+    requestedJid = recipient.requestedJid;
 
     const buffer = Buffer.from(base64, 'base64');
 
@@ -659,10 +669,18 @@ app.post('/send-document', async (req, res) => {
       success: true,
       message: `Documento ${filename} enviado com sucesso`,
       to: jid,
+      requestedTo: requestedJid,
       size: `${(buffer.length / 1024).toFixed(1)}KB`
     });
   } catch (error) {
     logger.error('Erro ao enviar documento:', error);
+    if (error instanceof RecipientError) {
+      return res.status(error.statusCode).json({
+        error: error.message,
+        code: error.code,
+        to: requestedJid
+      });
+    }
     res.status(500).json({
       error: 'Erro ao enviar documento',
       details: error.message
